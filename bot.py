@@ -2,7 +2,8 @@
 # ১) শুধু অ্যাডমিন বটকে ছবি পাঠালে বট সেটা প্রাইভেট স্টোরেজ চ্যানেলে রাখে এবং ওয়েবসাইটের জন্য ছবির লিংক ফেরত দেয়।
 # ২) ওয়েবসাইট ওই লিংক (/img/<মেসেজ আইডি>) খুললে বট চ্যানেল থেকে ছবি এনে ক্যাশ করে দেয়।
 # নিরাপত্তা: শুধু ছবি (photo) যায়, অন্য কিছু (ভিডিও/ফাইল) কখনো যায় না।
-import os, time, asyncio, logging
+import os, time, asyncio, logging, html, json
+import aiohttp
 from aiohttp import web
 from pyrogram import Client, filters
 from pyrogram.handlers import MessageHandler
@@ -14,6 +15,11 @@ E = os.environ
 ADMIN = int(E["ADMIN_ID"])            # শুধু এই আইডির মানুষ ছবি আপলোড করতে পারবে
 IMG_CH = int(E["IMG_CHANNEL"])        # স্টোরেজ প্রাইভেট চ্যানেলের আইডি, যেমন -1001234567890
 BASE = (E.get("BASE_URL") or E.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+SITE = (E.get("SITE_URL") or "").rstrip("/")            # মূল সাইটের ঠিকানা (শেয়ার প্রিভিউয়ের জন্য)
+SB_URL = (E.get("SUPABASE_URL") or "").rstrip("/")
+SB_KEY = E.get("SUPABASE_ANON_KEY") or ""               # পাবলিক/পাবলিশেবল কী (গোপন কী নয়)
+BACKUP = int(E["BACKUP_CHANNEL"]) if E.get("BACKUP_CHANNEL") else None  # ঐচ্ছিক: ছবির ব্যাকআপ চ্যানেল
+LATEST = 0                                               # স্টোরেজ চ্যানেলের সর্বশেষ মেসেজ আইডি (0 = জানা নেই)
 app = None
 
 # ===== IMG PROXY START =====
@@ -78,6 +84,10 @@ async def img_fetch(mid, small):
         IMG_LOCK.pop(key, None)
 
 
+def img_path(mid, small):
+    return os.path.join(IMG_DIR, f"{mid}{'s' if small else 'm'}.jpg")
+
+
 async def img_route(r):
     try:
         mid = int(r.match_info["mid"])
@@ -85,8 +95,12 @@ async def img_route(r):
             raise ValueError
     except ValueError:
         return web.Response(status=404)
+    small = r.query.get("s") == "1"
+    if not os.path.exists(img_path(mid, small)):          # ক্যাশে নেই, Telegram-এ যেতে হবে
+        if LATEST and mid > LATEST + 50:                  # চ্যানেলে এত বড় আইডিই নেই
+            return web.Response(status=404)
     try:
-        path = await img_fetch(mid, r.query.get("s") == "1")
+        path = await img_fetch(mid, small)
     except FloodWait as e:
         return web.Response(status=503, headers={"Retry-After": str(e.value)})
     except Exception as e:
@@ -100,6 +114,75 @@ async def img_route(r):
         "Content-Type": "image/jpeg",
     })
 # ===== IMG PROXY END =====
+
+
+# ===== শেয়ার প্রিভিউ: /p/{id} — WhatsApp/Telegram/Facebook-এ টাইটেল ও ছবি দেখানোর জন্য =====
+OGC = {}      # id -> (সময়, সারি)   ৩০ মিনিট মেমোরিতে থাকে, তাই ডাটাবেসে চাপ পড়ে না
+OGS = None
+
+
+def esc(x):
+    return html.escape(str(x or ""), quote=True)
+
+
+async def og_row(pid):
+    global OGS
+    c = OGC.get(pid)
+    if c and time.monotonic() - c[0] < 1800:
+        return c[1]
+    row = None
+    ok = False
+    if SB_URL and SB_KEY:
+        try:
+            h = {"apikey": SB_KEY}
+            if SB_KEY.startswith("eyJ"):
+                h["Authorization"] = "Bearer " + SB_KEY
+            if OGS is None or OGS.closed:
+                OGS = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
+            async with OGS.get(f"{SB_URL}/rest/v1/posts?id=eq.{pid}&select=title,descr,thumb,adult", headers=h) as resp:
+                d = await resp.json()
+            row = d[0] if isinstance(d, list) and d else None
+            ok = isinstance(d, list)
+        except Exception as e:
+            print("OG ERROR:", repr(e), flush=True)
+    if len(OGC) > 2000:
+        OGC.clear()
+    # ব্যর্থ হলে মাত্র ৫ মিনিট মনে রাখে, যাতে দ্রুত আবার চেষ্টা হয়
+    OGC[pid] = (time.monotonic() - (0 if ok else 1500), row)
+    return row
+
+
+async def og_route(r):
+    try:
+        pid = int(r.match_info["pid"])
+        if not 0 < pid < 10**9:
+            raise ValueError
+    except ValueError:
+        return web.Response(status=404)
+    if not SITE:
+        return web.Response(status=404, text="SITE_URL সেট করা নেই")
+    row = await og_row(pid) or {}
+    dest = f"{SITE}/post.html?v={pid}"
+    title = row.get("title") or "Viral Video"
+    desc = " ".join((row.get("descr") or "ভিডিও, ফটো ও গল্প — Viral Video").split())[:160]
+    img = row.get("thumb") or ""
+    if row.get("adult"):  # ১৮+ পোস্টের প্রিভিউতে আসল ছবি/টাইটেল দেখানো হয় না
+        title, desc, img = "🔞 ১৮+ কনটেন্ট", "এই কনটেন্ট ১৮ বছর বা তার বেশি বয়সীদের জন্য।", ""
+    if not img.startswith("http"):
+        img = SITE + "/icon-512.png"
+    page = f"""<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)} | Viral Video</title><meta name="robots" content="noindex">
+<meta name="description" content="{esc(desc)}">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Viral Video">
+<meta property="og:title" content="{esc(title)}"><meta property="og:description" content="{esc(desc)}"><meta property="og:image" content="{esc(img)}">
+<meta name="twitter:card" content="summary_large_image">
+<meta http-equiv="refresh" content="0;url={esc(dest)}">
+</head><body style="background:#0a0a14;color:#eee;font-family:system-ui;text-align:center;padding:40px">
+<p>খুলছে…</p><a style="color:#00e5ff" href="{esc(dest)}">এখানে চাপুন</a>
+<script>location.replace({json.dumps(dest)})</script></body></html>"""
+    return web.Response(text=page, content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff"})
+# ===== শেয়ার প্রিভিউ শেষ =====
 
 
 # ===== আপলোড (শুধু অ্যাডমিনের প্রাইভেট চ্যাট) =====
@@ -120,6 +203,7 @@ async def on_start(c, m):
 
 
 async def on_photo(c, m):
+    global LATEST
     if not is_admin(m):
         return
     try:
@@ -128,8 +212,16 @@ async def on_photo(c, m):
         print("UPLOAD ERROR:", repr(e), flush=True)
         await m.reply_text("❌ চ্যানেলে রাখা যায়নি। বট চ্যানেলের অ্যাডমিন (পোস্ট করার অনুমতিসহ) আছে কি না এবং IMG_CHANNEL আইডি ঠিক আছে কি না দেখুন।")
         return
+    LATEST = max(LATEST, sent.id)
+    note = ""
+    if BACKUP:
+        try:
+            await app.send_photo(BACKUP, m.photo.file_id)
+        except Exception as e:
+            print("BACKUP ERROR:", repr(e), flush=True)
+            note = "\n\n⚠️ ব্যাকআপ চ্যানেলে কপি হয়নি (বট সেখানে অ্যাডমিন কি না দেখুন)।"
     url = f"{BASE}/img/{sent.id}" if BASE else f"/img/{sent.id}"
-    await m.reply_text("✅ ছবি রাখা হয়েছে। এই লিংক বসান:\n\n" + url, quote=True)
+    await m.reply_text("✅ ছবি রাখা হয়েছে। এই লিংক বসান:\n\n" + url + note, quote=True)
 
 
 async def on_doc(c, m):
@@ -138,7 +230,7 @@ async def on_doc(c, m):
 
 
 async def main():
-    global app
+    global app, LATEST
     app = Client(
         "imgbot",
         api_id=int(E["API_ID"]),
@@ -157,9 +249,16 @@ async def main():
         print("CHANNEL OK:", ch.title, flush=True)
     except Exception as e:
         print("CHANNEL ERROR:", repr(e), flush=True)
+    try:  # চ্যানেলের সর্বশেষ আইডি জানা থাকলে বানানো আইডি দিয়ে ঘোরা ঠেকানো যায়
+        async for last in app.get_chat_history(IMG_CH, limit=1):
+            LATEST = max(LATEST, last.id)
+        print("LATEST ID:", LATEST, flush=True)
+    except Exception as e:
+        print("LATEST ERROR:", repr(e), flush=True)
     w = web.Application()
     w.router.add_get("/", lambda r: web.Response(text="ok"))
     w.router.add_get("/img/{mid}", img_route)
+    w.router.add_get("/p/{pid}", og_route)
     rn = web.AppRunner(w)
     await rn.setup()
     await web.TCPSite(rn, "0.0.0.0", int(E.get("PORT", 10000))).start()
