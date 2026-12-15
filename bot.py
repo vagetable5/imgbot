@@ -2,7 +2,7 @@
 # ১) শুধু অ্যাডমিন বটকে ছবি পাঠালে বট সেটা প্রাইভেট স্টোরেজ চ্যানেলে রাখে এবং ওয়েবসাইটের জন্য ছবির লিংক ফেরত দেয়।
 # ২) ওয়েবসাইট ওই লিংক (/img/<মেসেজ আইডি>) খুললে বট চ্যানেল থেকে ছবি এনে ক্যাশ করে দেয়।
 # নিরাপত্তা: শুধু ছবি (photo) যায়, অন্য কিছু (ভিডিও/ফাইল) কখনো যায় না।
-import os, time, asyncio, logging, html, json
+import os, re, time, asyncio, logging, html, json
 import aiohttp
 from aiohttp import web
 from pyrogram import Client, filters
@@ -91,13 +91,24 @@ def img_path(mid, small):
 
 
 async def warm():
-    """রিস্টার্টের পর ক্যাশ খালি থাকে; সাম্প্রতিক থাম্বনেইলগুলো ধীরে ধীরে আগেই নামিয়ে রাখে, যাতে প্রথম ভিজিটরকে অপেক্ষা করতে না হয়।"""
+    """রিস্টার্টের পর ক্যাশ খালি থাকে। সাইটের সাম্প্রতিক পোস্টের থাম্বনেইলগুলো ধীরে ধীরে আগেই নামিয়ে রাখে,
+    যাতে প্রথম ভিজিটরকে অপেক্ষা করতে না হয়। (বট চ্যানেলের পুরনো মেসেজ তালিকা পড়তে পারে না, তাই ডাটাবেস থেকে আইডি নেয়)"""
     await asyncio.sleep(5)
+    if not (SB_URL and SB_KEY):
+        print("WARM SKIP: SUPABASE_URL / SUPABASE_ANON_KEY নেই", flush=True)
+        return
     try:
+        h = {"apikey": SB_KEY}
+        if SB_KEY.startswith("eyJ"):
+            h["Authorization"] = "Bearer " + SB_KEY
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as sess:
+            async with sess.get(f"{SB_URL}/rest/v1/posts?select=thumb&thumb=not.is.null&order=created_at.desc&limit={WARM}", headers=h) as resp:
+                rows = await resp.json()
         ids = []
-        async for m in app.get_chat_history(IMG_CH, limit=WARM):
-            if m.photo:
-                ids.append(m.id)
+        for r in rows if isinstance(rows, list) else []:
+            m = re.search(r"/img/(\d+)", r.get("thumb") or "")
+            if m and int(m.group(1)) not in ids:
+                ids.append(int(m.group(1)))
         for mid in ids:
             try:
                 await img_fetch(mid, True)
@@ -277,12 +288,6 @@ async def main():
         print("CHANNEL OK:", ch.title, flush=True)
     except Exception as e:
         print("CHANNEL ERROR:", repr(e), flush=True)
-    try:  # চ্যানেলের সর্বশেষ আইডি জানা থাকলে বানানো আইডি দিয়ে ঘোরা ঠেকানো যায়
-        async for last in app.get_chat_history(IMG_CH, limit=1):
-            LATEST = max(LATEST, last.id)
-        print("LATEST ID:", LATEST, flush=True)
-    except Exception as e:
-        print("LATEST ERROR:", repr(e), flush=True)
     w = web.Application()
     w.router.add_get("/", lambda r: web.Response(text="ok"))
     w.router.add_get("/img/{mid}", img_route)
