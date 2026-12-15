@@ -19,6 +19,8 @@ SITE = (E.get("SITE_URL") or "").rstrip("/")            # মূল সাইট
 SB_URL = (E.get("SUPABASE_URL") or "").rstrip("/")
 SB_KEY = E.get("SUPABASE_ANON_KEY") or ""               # পাবলিক/পাবলিশেবল কী (গোপন কী নয়)
 BACKUP = int(E["BACKUP_CHANNEL"]) if E.get("BACKUP_CHANNEL") else None  # ঐচ্ছিক: ছবির ব্যাকআপ চ্যানেল
+WARM = int(E.get("WARM_COUNT", "60"))                     # চালুর পর সাম্প্রতিক কতটা থাম্বনেইল আগে থেকে ক্যাশ করবে (0 = বন্ধ)
+WARM_TASK = None
 LATEST = 0                                               # স্টোরেজ চ্যানেলের সর্বশেষ মেসেজ আইডি (0 = জানা নেই)
 app = None
 
@@ -86,6 +88,27 @@ async def img_fetch(mid, small):
 
 def img_path(mid, small):
     return os.path.join(IMG_DIR, f"{mid}{'s' if small else 'm'}.jpg")
+
+
+async def warm():
+    """রিস্টার্টের পর ক্যাশ খালি থাকে; সাম্প্রতিক থাম্বনেইলগুলো ধীরে ধীরে আগেই নামিয়ে রাখে, যাতে প্রথম ভিজিটরকে অপেক্ষা করতে না হয়।"""
+    await asyncio.sleep(5)
+    try:
+        ids = []
+        async for m in app.get_chat_history(IMG_CH, limit=WARM):
+            if m.photo:
+                ids.append(m.id)
+        for mid in ids:
+            try:
+                await img_fetch(mid, True)
+            except FloodWait as e:
+                await asyncio.sleep(e.value + 1)
+            except Exception as e:
+                print("WARM ERROR:", mid, repr(e), flush=True)
+            await asyncio.sleep(0.4)
+        print("WARM DONE:", len(ids), flush=True)
+    except Exception as e:
+        print("WARM ERROR:", repr(e), flush=True)
 
 
 async def img_route(r):
@@ -213,6 +236,11 @@ async def on_photo(c, m):
         await m.reply_text("❌ চ্যানেলে রাখা যায়নি। বট চ্যানেলের অ্যাডমিন (পোস্ট করার অনুমতিসহ) আছে কি না এবং IMG_CHANNEL আইডি ঠিক আছে কি না দেখুন।")
         return
     LATEST = max(LATEST, sent.id)
+    try:  # নতুন ছবি সাথে সাথেই ক্যাশ, প্রথম ভিজিটরকে অপেক্ষা করতে হবে না
+        await img_fetch(sent.id, True)
+        await img_fetch(sent.id, False)
+    except Exception as e:
+        print("WARM ONE ERROR:", repr(e), flush=True)
     note = ""
     if BACKUP:
         try:
@@ -230,7 +258,7 @@ async def on_doc(c, m):
 
 
 async def main():
-    global app, LATEST
+    global app, LATEST, WARM_TASK
     app = Client(
         "imgbot",
         api_id=int(E["API_ID"]),
@@ -259,6 +287,8 @@ async def main():
     w.router.add_get("/", lambda r: web.Response(text="ok"))
     w.router.add_get("/img/{mid}", img_route)
     w.router.add_get("/p/{pid}", og_route)
+    if WARM > 0:
+        WARM_TASK = asyncio.create_task(warm())
     rn = web.AppRunner(w)
     await rn.setup()
     await web.TCPSite(rn, "0.0.0.0", int(E.get("PORT", 10000))).start()
